@@ -190,15 +190,48 @@ def check_storage_security(storage_config):
     return findings
 
 
-def _is_unrestricted_source(source):
+def _get_clean_enum_str(val) -> str:
+    """Safely extracts lowercase string from an Azure Enum or string representation."""
+    if val is None:
+        return ""
+    if hasattr(val, "value"):
+        return str(val.value).strip().lower()
+    s = str(val).strip().lower()
+    if "." in s:
+        s = s.split(".")[-1].strip().lower()
+    return s
+
+
+def _is_unrestricted_source(source) -> bool:
+    """Checks whether a source prefix or list of prefixes allows unrestricted Internet traffic."""
     if not source:
         return False
     if isinstance(source, (list, tuple, set)):
         return any(_is_unrestricted_source(s) for s in source)
-    return str(source).strip().lower() in UNRESTRICTED_SOURCES
+    s = str(source).strip().lower()
+    if s in UNRESTRICTED_SOURCES:
+        return True
+    if s.endswith("/0"):
+        return True
+    return False
+
+
+def _is_wildcard_port(dest_port) -> bool:
+    """Checks whether destination port specification is a wildcard *."""
+    if not dest_port:
+        return False
+    if dest_port == "*":
+        return True
+    if isinstance(dest_port, (list, tuple, set)):
+        return any(_is_wildcard_port(p) for p in dest_port)
+    p_str = str(dest_port).strip()
+    if "," in p_str:
+        return any(_is_wildcard_port(part.strip()) for part in p_str.split(",") if part.strip())
+    return p_str == "*"
 
 
 def _extract_ports(dest_port):
+    """Legacy helper preserved for compatibility: flattens port lists / comma-separated strings."""
     if not dest_port:
         return []
     if isinstance(dest_port, (list, tuple, set)):
@@ -213,57 +246,182 @@ def _extract_ports(dest_port):
     return [p_str]
 
 
+def _port_in_spec(target_port: int, port_spec) -> bool:
+    """Checks if target_port integer is matched by port_spec (single port, range, list, or *)."""
+    if not port_spec:
+        return False
+    if isinstance(port_spec, (list, tuple, set)):
+        return any(_port_in_spec(target_port, p) for p in port_spec)
+
+    spec_str = str(port_spec).strip()
+    if "," in spec_str:
+        return any(
+            _port_in_spec(target_port, part.strip())
+            for part in spec_str.split(",")
+            if part.strip()
+        )
+
+    if spec_str == "*":
+        return True
+
+    if "-" in spec_str:
+        parts = spec_str.split("-")
+        if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
+            low = int(parts[0].strip())
+            high = int(parts[1].strip())
+            return low <= target_port <= high
+
+    if spec_str.isdigit():
+        return int(spec_str) == target_port
+
+    return False
+
+
+def _port_in_spec_specific(target_port: int, port_spec) -> bool:
+    """Checks if target_port is covered by a specific rule or range, excluding pure wildcard *."""
+    if not port_spec or _is_wildcard_port(port_spec):
+        return False
+    return _port_in_spec(target_port, port_spec)
+
+
+def _protocol_matches(rule_protocol, target_protocol: str = "tcp") -> bool:
+    clean = _get_clean_enum_str(rule_protocol)
+    if clean in ("*", "any", ""):
+        return True
+    return clean == target_protocol.lower()
+
+
+def _format_rule_details(rule) -> str:
+    """Generates explanatory metadata describing the rule configuration."""
+    if not rule:
+        return ""
+    name = rule.get("name")
+    port = rule.get("destination_port") or rule.get("destination_port_range") or rule.get("destination_port_ranges")
+    proto = _get_clean_enum_str(rule.get("protocol")).upper() or "TCP"
+    prio = rule.get("priority")
+    source = rule.get("source") or rule.get("source_address_prefix")
+
+    details = []
+    if name:
+        details.append(f"rule '{name}'")
+    if port:
+        details.append(f"port {port}")
+    if proto:
+        details.append(proto)
+    if source:
+        details.append(f"source '{source}'")
+    if prio is not None:
+        details.append(f"priority {prio}")
+
+    return " by security " + ", ".join(details) if details else ""
+
+
 def check_nsg_security(nsg_config):
     findings = []
 
-    ssh_exposed = False
-    rdp_exposed = False
-    http_exposed = False
-    wildcard_exposed = False
-    db_exposed = {}
-
+    # 1. Filter and sort inbound rules by priority ascending (lowest number = highest priority)
+    inbound_rules = []
     for rule in nsg_config.get("rules", []):
-        direction = str(rule.get("direction", "")).strip().lower()
-        access = str(rule.get("access", "")).strip().lower()
+        direction = _get_clean_enum_str(rule.get("direction"))
+        if direction == "inbound":
+            inbound_rules.append(rule)
 
-        if direction == "inbound" and access == "allow":
-            source = rule.get("source") or rule.get("source_address_prefix")
-            if _is_unrestricted_source(source):
-                dest_port = (
-                    rule.get("destination_port")
-                    or rule.get("destination_port_range")
-                    or rule.get("destination_port_ranges")
-                )
-                ports = _extract_ports(dest_port)
+    def _get_rule_priority(r):
+        p = r.get("priority")
+        if p is not None:
+            try:
+                return int(p)
+            except (ValueError, TypeError):
+                pass
+        return 65000
 
-                if "*" in ports:
-                    wildcard_exposed = True
-                if "22" in ports:
-                    ssh_exposed = True
-                if "3389" in ports:
-                    rdp_exposed = True
-                if "80" in ports:
-                    http_exposed = True
+    inbound_rules.sort(key=_get_rule_priority)
 
-                for p, service in DATABASE_PORTS.items():
-                    if p in ports:
-                        db_exposed[p] = service
+    # 2. Evaluate effective exposure for a specific target port and protocol
+    def _evaluate_port_exposure(target_port: int, protocol: str = "tcp"):
+        """
+        Evaluates effective exposure for a specific target port in priority order.
+        Returns: (is_exposed: bool, matching_rule: dict | None)
+        """
+        for r in inbound_rules:
+            source = r.get("source") or r.get("source_address_prefix")
+            if not _is_unrestricted_source(source):
+                continue
 
-    # 1. Management Exposure (SSH & RDP)
+            if not _protocol_matches(r.get("protocol"), protocol):
+                continue
+
+            dest_port = (
+                r.get("destination_port")
+                or r.get("destination_port_range")
+                or r.get("destination_port_ranges")
+            )
+            access = _get_clean_enum_str(r.get("access"))
+
+            # Deny rule matching target_port (including wildcard *) blocks unrestricted traffic
+            if access == "deny" and _port_in_spec(target_port, dest_port):
+                return False, r
+
+            # Allow rule specifically covering target port (or port range) exposes it
+            if access == "allow" and _port_in_spec_specific(target_port, dest_port):
+                return True, r
+
+        return False, None
+
+    # 3. Evaluate Wildcard Destination Port Exposure (*)
+    wildcard_rule = None
+    for r in inbound_rules:
+        source = r.get("source") or r.get("source_address_prefix")
+        if not _is_unrestricted_source(source):
+            continue
+
+        dest_port = (
+            r.get("destination_port")
+            or r.get("destination_port_range")
+            or r.get("destination_port_ranges")
+        )
+        access = _get_clean_enum_str(r.get("access"))
+
+        if _is_wildcard_port(dest_port):
+            if access == "deny":
+                # Wildcard traffic explicitly denied
+                break
+            if access == "allow":
+                wildcard_rule = r
+                break
+
+    wildcard_exposed = wildcard_rule is not None
+
+    # 4. Evaluate Standard Target Services
+    ssh_exposed, ssh_rule = _evaluate_port_exposure(22, "tcp")
+    rdp_exposed, rdp_rule = _evaluate_port_exposure(3389, "tcp")
+    http_exposed, http_rule = _evaluate_port_exposure(80, "tcp")
+
+    db_exposed = {}
+    for port_str, service in DATABASE_PORTS.items():
+        is_exp, rule = _evaluate_port_exposure(int(port_str), "tcp")
+        if is_exp:
+            db_exposed[port_str] = (service, rule)
+
+    # 5. Build Findings
+
+    # 5a. Management Exposure (SSH & RDP)
     if ssh_exposed:
+        details = _format_rule_details(ssh_rule)
         findings.append({
             "rule_id": "NSG-22-001",
             "severity": "HIGH",
             "title": "SSH exposed to the Internet",
-            "description": "Inbound SSH traffic is allowed from any source.",
+            "description": f"Inbound SSH traffic is allowed from any source{details}.",
             "recommendation": "Restrict SSH access to trusted IP addresses or remove the rule if it is not required.",
         })
     if rdp_exposed:
+        details = _format_rule_details(rdp_rule)
         findings.append({
             "rule_id": "NSG-3389-001",
             "severity": "HIGH",
             "title": "RDP exposed to the Internet",
-            "description": "Inbound RDP traffic is allowed from any source.",
+            "description": f"Inbound RDP traffic is allowed from any source{details}.",
             "recommendation": "Restrict RDP access to trusted IP addresses or remove the rule if it is not required.",
         })
     if not ssh_exposed and not rdp_exposed:
@@ -275,13 +433,14 @@ def check_nsg_security(nsg_config):
             "recommendation": "No action required.",
         })
 
-    # 2. Unencrypted HTTP Exposure (Port 80)
+    # 5b. Unencrypted HTTP Exposure (Port 80)
     if http_exposed:
+        details = _format_rule_details(http_rule)
         findings.append({
             "rule_id": "NSG-80-001",
             "severity": "MEDIUM",
             "title": "Unencrypted HTTP (Port 80) exposed to the Internet",
-            "description": "Inbound cleartext HTTP traffic is allowed from unrestricted internet sources.",
+            "description": f"Inbound cleartext HTTP traffic is allowed from unrestricted internet sources{details}.",
             "recommendation": "Restrict port 80 access and enforce HTTPS (port 443) with TLS encryption.",
         })
     else:
@@ -293,14 +452,15 @@ def check_nsg_security(nsg_config):
             "recommendation": "No action required.",
         })
 
-    # 3. Database Services Exposure
+    # 5c. Database Services Exposure
     if db_exposed:
-        for port, service in db_exposed.items():
+        for port_str, (service, rule) in db_exposed.items():
+            details = _format_rule_details(rule)
             findings.append({
-                "rule_id": f"NSG-{port}-001",
+                "rule_id": f"NSG-{port_str}-001",
                 "severity": "HIGH",
                 "title": f"Database service ({service}) exposed to the Internet",
-                "description": f"Inbound {service} (port {port}) database traffic is allowed from unrestricted internet sources.",
+                "description": f"Inbound {service} (port {port_str}) database traffic is allowed from unrestricted internet sources{details}.",
                 "recommendation": "Restrict database access to internal virtual networks or private endpoints; never expose database listeners directly to the Internet.",
             })
     else:
@@ -312,13 +472,14 @@ def check_nsg_security(nsg_config):
             "recommendation": "No action required.",
         })
 
-    # 4. Wildcard Destination Port Exposure (*)
+    # 5d. Wildcard Destination Port Exposure (*)
     if wildcard_exposed:
+        details = _format_rule_details(wildcard_rule)
         findings.append({
             "rule_id": "NSG-ALL-001",
             "severity": "HIGH",
             "title": "All destination ports (*) exposed to the Internet",
-            "description": "An inbound rule permits unrestricted access to all destination ports (*), completely bypassing perimeter port filtering.",
+            "description": f"An inbound rule permits unrestricted access to all destination ports (*){details}, completely bypassing perimeter port filtering.",
             "recommendation": "Replace the wildcard destination port rule with specific, least-privilege port rules restricted to trusted IP addresses.",
         })
     else:
@@ -328,6 +489,40 @@ def check_nsg_security(nsg_config):
             "title": "No wildcard port exposure detected",
             "description": "No inbound rule exposes all destination ports (*) to unrestricted internet sources.",
             "recommendation": "No action required.",
+        })
+
+    # 5e. Other Inbound Allow Rules Exposed to the Internet
+    covered_rules = [r for r in [ssh_rule, rdp_rule, http_rule, wildcard_rule] if r is not None]
+    for _, rule in db_exposed.values():
+        if rule is not None:
+            covered_rules.append(rule)
+
+    for r in inbound_rules:
+        if any(r is c for c in covered_rules):
+            continue
+        access = _get_clean_enum_str(r.get("access"))
+        if access != "allow":
+            continue
+        source = r.get("source") or r.get("source_address_prefix")
+        if not _is_unrestricted_source(source):
+            continue
+        dest_port = (
+            r.get("destination_port")
+            or r.get("destination_port_range")
+            or r.get("destination_port_ranges")
+        )
+        if _is_wildcard_port(dest_port):
+            continue
+
+        rule_name = r.get("name", "unnamed")
+        proto = _get_clean_enum_str(r.get("protocol")).upper() or "ANY"
+        details = _format_rule_details(r)
+        findings.append({
+            "rule_id": f"NSG-CUSTOM-{rule_name}",
+            "severity": "HIGH",
+            "title": f"Inbound service exposed to the Internet ({rule_name})",
+            "description": f"Inbound rule allows unrestricted Internet traffic on port(s) {dest_port} ({proto}){details}.",
+            "recommendation": f"Restrict rule '{rule_name}' to specific trusted IP addresses or virtual networks.",
         })
 
     return findings

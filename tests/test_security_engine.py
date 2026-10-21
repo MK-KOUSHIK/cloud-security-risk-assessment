@@ -522,6 +522,247 @@ class TestNSGSecurityRules(unittest.TestCase):
         self.assertEqual(finding_map["NSG-80-001"]["severity"], "MEDIUM")
         self.assertEqual(finding_map["NSG-1433-001"]["severity"], "HIGH")
 
+    def test_nsg_azure_enums_and_broad_sources(self):
+        """Verify that Azure SDK enum instances (e.g. SecurityRuleDirection.INBOUND) are handled correctly."""
+        try:
+            from azure.mgmt.network.models import SecurityRuleDirection, SecurityRuleAccess
+            dir_inbound = SecurityRuleDirection.INBOUND
+            acc_allow = SecurityRuleAccess.ALLOW
+        except ImportError:
+            from enum import Enum
+            class SecurityRuleDirection(str, Enum):
+                INBOUND = "Inbound"
+            class SecurityRuleAccess(str, Enum):
+                ALLOW = "Allow"
+            dir_inbound = SecurityRuleDirection.INBOUND
+            acc_allow = SecurityRuleAccess.ALLOW
+
+        for unrestricted_source in ["*", "Internet", "internet", "0.0.0.0/0", "::/0", "any", "/0"]:
+            with self.subTest(source=unrestricted_source):
+                config = {
+                    "name": "nsg-cloud-security-demo",
+                    "rules": [
+                        {
+                            "name": "sshtest",
+                            "direction": dir_inbound,
+                            "access": acc_allow,
+                            "protocol": "Tcp",
+                            "source": unrestricted_source,
+                            "destination_port": "22",
+                            "priority": 100,
+                        }
+                    ],
+                }
+                findings = check_nsg_security(config)
+                finding_map = {f["rule_id"]: f for f in findings}
+
+                self.assertIn("NSG-22-001", finding_map)
+                self.assertEqual(finding_map["NSG-22-001"]["severity"], "HIGH")
+                self.assertIn("sshtest", finding_map["NSG-22-001"]["description"])
+
+    def test_nsg_restricted_source_inbound_allow_not_exposed(self):
+        """A restricted-source inbound Allow rule must not automatically be classified as internet-wide exposure."""
+        restricted_sources = ["10.0.0.5/32", "192.168.1.0/24", "172.16.0.0/12", "VirtualNetwork", "Corp-Vpn-IP"]
+        for restricted_source in restricted_sources:
+            with self.subTest(source=restricted_source):
+                config = {
+                    "name": "nsg-internal-only",
+                    "rules": [
+                        {
+                            "name": "allow-ssh-internal",
+                            "direction": "Inbound",
+                            "access": "Allow",
+                            "protocol": "Tcp",
+                            "source": restricted_source,
+                            "destination_port": "22",
+                            "priority": 100,
+                        },
+                        {
+                            "name": "allow-rdp-internal",
+                            "direction": "Inbound",
+                            "access": "Allow",
+                            "protocol": "Tcp",
+                            "source": restricted_source,
+                            "destination_port": "3389",
+                            "priority": 110,
+                        },
+                    ],
+                }
+                findings = check_nsg_security(config)
+                finding_map = {f["rule_id"]: f for f in findings}
+
+                # SSH, RDP should evaluate to PASS (represented by NSG-001)
+                self.assertIn("NSG-001", finding_map)
+                self.assertEqual(finding_map["NSG-001"]["severity"], "PASS")
+                self.assertNotIn("NSG-22-001", finding_map)
+                self.assertNotIn("NSG-3389-001", finding_map)
+                self.assertEqual(finding_map["NSG-ALL-001"]["severity"], "PASS")
+
+    def test_nsg_deny_rule_not_exposed(self):
+        """Inbound Deny rules, even with wildcard source and sensitive ports, must not trigger exposure findings."""
+        config = {
+            "name": "nsg-deny-demo",
+            "rules": [
+                {
+                    "name": "deny-ssh-all",
+                    "direction": "Inbound",
+                    "access": "Deny",
+                    "protocol": "*",
+                    "source": "*",
+                    "destination_port": "22",
+                    "priority": 100,
+                },
+                {
+                    "name": "deny-rdp-all",
+                    "direction": "Inbound",
+                    "access": "Deny",
+                    "protocol": "Tcp",
+                    "source": "Internet",
+                    "destination_port": "3389",
+                    "priority": 110,
+                },
+            ],
+        }
+        findings = check_nsg_security(config)
+        finding_map = {f["rule_id"]: f for f in findings}
+
+        self.assertIn("NSG-001", finding_map)
+        self.assertEqual(finding_map["NSG-001"]["severity"], "PASS")
+        self.assertNotIn("NSG-22-001", finding_map)
+        self.assertNotIn("NSG-3389-001", finding_map)
+
+    def test_nsg_port_range_exposure(self):
+        """Inbound Allow rules using destination port ranges (e.g. 20-25 for SSH, 3000-4000 for RDP) must be detected."""
+        config = {
+            "name": "nsg-port-ranges",
+            "rules": [
+                {
+                    "name": "allow-range-ssh",
+                    "direction": "Inbound",
+                    "access": "Allow",
+                    "protocol": "Tcp",
+                    "source": "*",
+                    "destination_port": "20-25",
+                    "priority": 100,
+                },
+                {
+                    "name": "allow-range-rdp",
+                    "direction": "Inbound",
+                    "access": "Allow",
+                    "protocol": "Tcp",
+                    "source": "Internet",
+                    "destination_port": "3000-4000",
+                    "priority": 110,
+                },
+            ],
+        }
+        findings = check_nsg_security(config)
+        finding_map = {f["rule_id"]: f for f in findings}
+
+        self.assertIn("NSG-22-001", finding_map)
+        self.assertEqual(finding_map["NSG-22-001"]["severity"], "HIGH")
+        self.assertIn("20-25", finding_map["NSG-22-001"]["description"])
+
+        self.assertIn("NSG-3389-001", finding_map)
+        self.assertEqual(finding_map["NSG-3389-001"]["severity"], "HIGH")
+        self.assertIn("3000-4000", finding_map["NSG-3389-001"]["description"])
+
+    def test_nsg_priority_and_rule_shadowing(self):
+        """Higher-priority Deny rules must shadow lower-priority Allow rules for the same port and protocol."""
+        # Case A: Deny (prio 100) shadows Allow (prio 200) -> Port 22 remains blocked (PASS)
+        config_shadowed = {
+            "name": "nsg-shadowed-allow",
+            "rules": [
+                {
+                    "name": "deny-ssh-first",
+                    "direction": "Inbound",
+                    "access": "Deny",
+                    "protocol": "Tcp",
+                    "source": "*",
+                    "destination_port": "22",
+                    "priority": 100,
+                },
+                {
+                    "name": "allow-ssh-later",
+                    "direction": "Inbound",
+                    "access": "Allow",
+                    "protocol": "Tcp",
+                    "source": "*",
+                    "destination_port": "22",
+                    "priority": 200,
+                },
+            ],
+        }
+        findings_a = check_nsg_security(config_shadowed)
+        map_a = {f["rule_id"]: f for f in findings_a}
+        self.assertIn("NSG-001", map_a)
+        self.assertEqual(map_a["NSG-001"]["severity"], "PASS")
+        self.assertNotIn("NSG-22-001", map_a)
+
+        # Case B: Allow (prio 100) takes precedence over Deny (prio 200) -> Port 22 is exposed (HIGH)
+        config_allowed_first = {
+            "name": "nsg-allowed-first",
+            "rules": [
+                {
+                    "name": "allow-ssh-first",
+                    "direction": "Inbound",
+                    "access": "Allow",
+                    "protocol": "Tcp",
+                    "source": "*",
+                    "destination_port": "22",
+                    "priority": 100,
+                },
+                {
+                    "name": "deny-ssh-later",
+                    "direction": "Inbound",
+                    "access": "Deny",
+                    "protocol": "Tcp",
+                    "source": "*",
+                    "destination_port": "22",
+                    "priority": 200,
+                },
+            ],
+        }
+        findings_b = check_nsg_security(config_allowed_first)
+        map_b = {f["rule_id"]: f for f in findings_b}
+        self.assertEqual(map_b["NSG-22-001"]["severity"], "HIGH")
+
+    def test_nsg_finding_serialization_and_schema(self):
+        """Findings must strictly conform to API contract schema and be JSON-serializable."""
+        import json
+        config = {
+            "name": "nsg-serialization-test",
+            "rules": [
+                {
+                    "name": "sshtest",
+                    "direction": "Inbound",
+                    "access": "Allow",
+                    "protocol": "Tcp",
+                    "source": "*",
+                    "destination_port": "22",
+                    "priority": 100,
+                }
+            ],
+        }
+        findings = check_nsg_security(config)
+        # Verify JSON serializability
+        serialized = json.dumps(findings)
+        deserialized = json.loads(serialized)
+        self.assertIsInstance(deserialized, list)
+
+        required_keys = {
+            "rule_id",
+            "severity",
+            "title",
+            "description",
+            "recommendation",
+        }
+        for finding in findings:
+            for key in required_keys:
+                self.assertIn(key, finding)
+                self.assertIsInstance(finding[key], str)
+            self.assertIn(finding["severity"], ["CRITICAL", "HIGH", "MEDIUM", "LOW", "PASS"])
+
 
 class TestRiskScoreCalculation(unittest.TestCase):
     """Test suite for risk score calculation and severity levels."""

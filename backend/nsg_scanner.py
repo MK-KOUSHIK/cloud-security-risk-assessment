@@ -100,13 +100,23 @@ def get_nsg_security_config(
         logger.error("Azure SDK error during NSG scan after %.2fs: %s", elapsed, err)
         raise RuntimeError(f"Azure NSG scan failed: {err}") from err
 
+    def _normalize_azure_enum(val):
+        if val is None:
+            return ""
+        if hasattr(val, "value"):
+            return str(val.value)
+        s = str(val).strip()
+        if "." in s:
+            s = s.split(".")[-1]
+        return s
+
     rules = []
     for rule in nsg.security_rules:
         rules.append({
             "name": rule.name,
-            "direction": rule.direction,
-            "access": rule.access,
-            "protocol": rule.protocol,
+            "direction": _normalize_azure_enum(rule.direction),
+            "access": _normalize_azure_enum(rule.access),
+            "protocol": _normalize_azure_enum(rule.protocol),
             "source": (
                 rule.source_address_prefix
                 or getattr(rule, "source_address_prefixes", None)
